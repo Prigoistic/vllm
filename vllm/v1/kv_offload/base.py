@@ -780,6 +780,11 @@ class OffloadingWorker(ABC):
         """Whether this worker can take transfers."""
         return True
 
+    def begin_step(self) -> None:
+        """Called once per engine step, before the step's transfers are
+        submitted."""
+        return
+
     def shutdown(self) -> None:
         return
 

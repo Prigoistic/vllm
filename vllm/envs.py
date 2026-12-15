@@ -338,8 +338,12 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_RELOAD_MODE: Literal["auto", "layerwise", "direct"] = "auto"
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
-    VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS: int = 8192
-    VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS: int = 16384
+    VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS: int = 512
+    VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS: int = 8192
+    VLLM_KV_OFFLOAD_SHORT_LOAD_MAX_CHUNKS: int = 192
+    VLLM_KV_OFFLOAD_SHORT_LOAD_INFLIGHT_DESCRIPTORS: int = 1024
+    VLLM_KV_OFFLOAD_SHORT_LOAD_HOLD_STEPS: int = 1
+    VLLM_KV_OFFLOAD_SHORT_LOAD_SIZE_RATIO: int = 4
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_LORA_DISABLE_PDL: bool = False
@@ -2352,7 +2356,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # until the copy engine drains it, stalling the next model step. 0 = submit
     # each load in one call.
     "VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS": lambda: int(
-        os.getenv("VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS", "8192")
+        os.getenv("VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS", "512")
     ),
     # Cap on CPU->GPU load copy descriptors submitted but not finished yet. Each
     # engine step tops them up to the cap. Keep it below the copies a stream's
@@ -2362,7 +2366,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_KV_OFFLOAD_MAX_LOAD_SUBMIT_DESCRIPTORS only. Loads on the Triton
     # path (pages under 28 KiB) have no copy queue and keep the per-step cap.
     "VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS": lambda: int(
-        os.getenv("VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS", "16384")
+        os.getenv("VLLM_KV_OFFLOAD_MAX_LOAD_INFLIGHT_DESCRIPTORS", "8192")
+    ),
+    # An async CPU-KV-offload load of at most this many CPU chunks, or at
+    # most 1/VLLM_KV_OFFLOAD_SHORT_LOAD_SIZE_RATIO of the regular loads'
+    # unfinished chunks, goes on its own stream, and the regular loads'
+    # in-flight copy descriptors are capped while it copies and for
+    # VLLM_KV_OFFLOAD_SHORT_LOAD_HOLD_STEPS engine steps after it finishes.
+    # A step's GPU work waits for copy batches in flight when it is issued,
+    # so without the cap the short request's first step waits for them.
+    # 0 = never treat a load as short.
+    "VLLM_KV_OFFLOAD_SHORT_LOAD_MAX_CHUNKS": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_SHORT_LOAD_MAX_CHUNKS", "192")
+    ),
+    # Regular-load in-flight descriptor cap while a short load is guarded;
+    # 0 pauses regular submissions.
+    "VLLM_KV_OFFLOAD_SHORT_LOAD_INFLIGHT_DESCRIPTORS": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_SHORT_LOAD_INFLIGHT_DESCRIPTORS", "1024")
+    ),
+    # Engine steps the cap stays after the short load finishes.
+    "VLLM_KV_OFFLOAD_SHORT_LOAD_HOLD_STEPS": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_SHORT_LOAD_HOLD_STEPS", "1")
+    ),
+    # 0 = only VLLM_KV_OFFLOAD_SHORT_LOAD_MAX_CHUNKS decides what is short.
+    "VLLM_KV_OFFLOAD_SHORT_LOAD_SIZE_RATIO": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_SHORT_LOAD_SIZE_RATIO", "4")
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.

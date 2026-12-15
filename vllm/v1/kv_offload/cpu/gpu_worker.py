@@ -30,6 +30,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+from vllm.v1.kv_offload.cpu.load_guard import ShortLoadGuard
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
@@ -433,6 +434,7 @@ class SingleDirectionOffloadingHandler:
         self._event_pool: list[torch.Event] = []
         # list of pinned descriptor buffer sets available for re-use
         self._buffer_pool: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self.guard: ShortLoadGuard | None = None
 
     def _estimate_max_copy_ops(self, group_sizes: Sequence[int]) -> int:
         """Upper bound on the number of copy descriptors for a transfer.
@@ -701,7 +703,11 @@ class SingleDirectionOffloadingHandler:
             return
         while self._inflight and _event_done(self._inflight[0][0]):
             self._inflight.popleft()
-        room = self.max_inflight_descriptors - sum(n for _, n in self._inflight)
+        cap = self.max_inflight_descriptors
+        guarded = self.guard.inflight_cap if self.guard is not None else None
+        if guarded is not None:
+            cap = min(cap, guarded)
+        room = cap - sum(n for _, n in self._inflight)
         if room > 0:
             self._submit_pending(room, per_call=self.max_descriptors_per_submit)
 
@@ -1015,6 +1021,13 @@ class CPUOffloadingWorker(OffloadingWorker):
         )
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
+        self._short_load_guard = ShortLoadGuard(
+            max_chunks=envs.VLLM_KV_OFFLOAD_SHORT_LOAD_MAX_CHUNKS,
+            guarded_inflight=envs.VLLM_KV_OFFLOAD_SHORT_LOAD_INFLIGHT_DESCRIPTORS,
+            hold_steps=envs.VLLM_KV_OFFLOAD_SHORT_LOAD_HOLD_STEPS,
+            size_ratio=envs.VLLM_KV_OFFLOAD_SHORT_LOAD_SIZE_RATIO,
+        )
+        self._load_handler.guard = self._short_load_guard
 
     def start_deferred_setup(self) -> None:
         if self._defer_host_setup and self._setup_thread is None:
@@ -1081,15 +1094,32 @@ class CPUOffloadingWorker(OffloadingWorker):
     ) -> bool:
         """Async CPU -> GPU."""
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
-        handler = self._expedited_load_handler if expedited else self._load_handler
-        return handler.transfer_async(job_id, device_ptrs, src_spec)
+        guarded = self._short_load_guard.admit(
+            job_id, len(src_spec.block_ids), expedited
+        )
+        handler = (
+            self._expedited_load_handler if expedited or guarded else self._load_handler
+        )
+        try:
+            accepted = handler.transfer_async(job_id, device_ptrs, src_spec)
+        except BaseException:
+            self._short_load_guard.release(job_id)
+            raise
+        if not accepted:
+            self._short_load_guard.release(job_id)
+        return accepted
 
     def get_finished(self) -> list[TransferResult]:
-        return (
-            self._store_handler.get_finished()
-            + self._load_handler.get_finished()
+        stores = self._store_handler.get_finished()
+        loads = (
+            self._load_handler.get_finished()
             + self._expedited_load_handler.get_finished()
         )
+        self._short_load_guard.finish(result.job_id for result in loads)
+        return stores + loads
+
+    def begin_step(self) -> None:
+        self._short_load_guard.begin_step()
 
     def wait(self, job_ids: set[int]) -> None:
         self._store_handler.wait(job_ids)
